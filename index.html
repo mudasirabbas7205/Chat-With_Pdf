@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Chat with PDF</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#171a21; --muted:#667085; --accent:#4f46e5; --border:#e4e7ec; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  .wrap { max-width:860px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { margin:8px 0 4px; font-size:30px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; margin-bottom:16px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:9px; padding:10px 16px; font-size:15px; cursor:pointer; }
+  button.secondary { background:#eef2ff; color:var(--accent); }
+  button:disabled { opacity:.55; cursor:default; }
+  #status { color:var(--muted); font-size:14px; margin-top:10px; }
+  #chat { display:flex; flex-direction:column; gap:12px; min-height:120px; }
+  .msg { padding:12px 14px; border-radius:12px; line-height:1.55; white-space:pre-wrap; word-wrap:break-word; }
+  .user { background:#eef2ff; align-self:flex-end; max-width:85%; }
+  .bot { background:#f2f4f7; align-self:flex-start; max-width:92%; }
+  .cite { color:var(--accent); font-weight:600; }
+  details { margin-top:10px; font-size:14px; color:var(--muted); }
+  summary { cursor:pointer; color:var(--accent); }
+  .source { border-top:1px solid var(--border); padding:8px 0; white-space:pre-wrap; }
+  form { display:flex; gap:10px; margin-top:16px; }
+  input[type=text] { flex:1; padding:12px 14px; border:1px solid var(--border); border-radius:9px; font-size:15px; }
+  .chip { background:#fff; color:var(--accent); border:1px solid var(--border); padding:7px 12px; font-size:13px; border-radius:999px; }
+  ol { color:var(--muted); line-height:1.7; margin:6px 0 0; padding-left:20px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📄 Chat with PDF</h1>
+  <p class="sub">Upload a PDF and ask it questions. Answers quote the document and cite the exact page. Your files stay in your browser — nothing is uploaded to a server.</p>
+
+  <div class="card">
+    <div class="row">
+      <input type="file" id="files" accept="application/pdf" multiple />
+      <button class="secondary" id="sampleBtn" type="button">Load sample document</button>
+      <button class="secondary" id="clearBtn" type="button">Clear chat</button>
+    </div>
+    <div id="status">No document loaded yet.</div>
+    <div class="row" id="suggestions" style="margin-top:12px"></div>
+  </div>
+
+  <div class="card">
+    <div id="chat"></div>
+    <form id="askForm">
+      <input type="text" id="question" placeholder="Ask a question about your PDF…" autocomplete="off" />
+      <button type="submit" id="askBtn">Ask</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <strong>How it works</strong>
+    <ol>
+      <li><b>Extract</b> — PDF.js reads the text page by page.</li>
+      <li><b>Chunk</b> — text is split into overlapping passages.</li>
+      <li><b>Retrieve</b> — TF-IDF ranking finds the passages matching your question.</li>
+      <li><b>Answer &amp; cite</b> — the best passage is quoted with its page number.</li>
+    </ol>
+  </div>
+</div>
+
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+const STOP = new Set("the a an and or of to in is are was were be been what when where who whom which how why do does did can could should would i you he she it we they this that these those for on with as at by from about into than then so such if but not no yes".split(" "));
+let chunks = [];   // {source, page, text, tf:Map}
+let idf = new Map();
+
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const tokenize = s => (s.toLowerCase().match(/[a-z0-9]+/g) || []).filter(w => !STOP.has(w) && w.length > 1);
+
+function chunkPages(pages, size = 900, overlap = 150) {
+  const out = [];
+  for (const p of pages) {
+    const text = p.text;
+    if (text.length <= size) { out.push({source:p.source, page:p.page, text}); continue; }
+    let start = 0;
+    while (start < text.length) {
+      let end = start + size;
+      if (end < text.length) {
+        const boundary = Math.max(text.lastIndexOf(". ", end), text.lastIndexOf("\n", end));
+        if (boundary > start + size / 2) end = boundary + 1;
+      }
+      const piece = text.slice(start, end).trim();
+      if (piece) out.push({source:p.source, page:p.page, text:piece});
+      if (end >= text.length) break;
+      start = Math.max(end - overlap, start + size - overlap);
+    }
+  }
+  return out;
+}
+
+function buildIndex(newChunks) {
+  chunks = newChunks;
+  const df = new Map();
+  for (const c of chunks) {
+    c.tf = new Map();
+    for (const w of tokenize(c.text)) c.tf.set(w, (c.tf.get(w) || 0) + 1);
+    for (const w of c.tf.keys()) df.set(w, (df.get(w) || 0) + 1);
+  }
+  idf = new Map();
+  for (const [w, n] of df) idf.set(w, Math.log(1 + chunks.length / n));
+}
+
+function search(question, k = 4) {
+  const terms = [...new Set(tokenize(question))];
+  return chunks
+    .map(c => {
+      let score = 0;
+      for (const t of terms) if (c.tf.has(t)) score += (1 + Math.log(c.tf.get(t))) * (idf.get(t) || 0);
+      return {chunk:c, score};
+    })
+    .filter(r => r.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, k);
+}
+
+function addMsg(role, html) {
+  const div = document.createElement("div");
+  div.className = "msg " + role;
+  div.innerHTML = html;
+  $("chat").appendChild(div);
+  div.scrollIntoView({behavior:"smooth", block:"end"});
+  return div;
+}
+
+function setSuggestions(list) {
+  $("suggestions").innerHTML = "";
+  for (const q of list) {
+    const b = document.createElement("button");
+    b.className = "chip"; b.type = "button"; b.textContent = q;
+    b.onclick = () => { $("question").value = q; $("askForm").requestSubmit(); };
+    $("suggestions").appendChild(b);
+  }
+}
+
+function loadPages(pages, label) {
+  if (!pages.length) {
+    $("status").textContent = "No readable text found. This PDF may be scanned images — it would need OCR first.";
+    return;
+  }
+  buildIndex(chunkPages(pages));
+  $("chat").innerHTML = "";
+  $("status").textContent = `Indexed ${pages.length} page(s) into ${chunks.length} chunks from ${label}. Ask away!`;
+  addMsg("bot", "Document loaded. Ask me anything about it — I'll quote the relevant passage and cite the page.");
+}
+
+async function extractPdf(file) {
+  const data = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({data}).promise;
+  const pages = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    const text = content.items.map(it => it.str).join(" ").replace(/\s+/g, " ").trim();
+    if (text) pages.push({source:file.name, page:i, text});
+  }
+  return pages;
+}
+
+$("files").addEventListener("change", async e => {
+  const files = [...e.target.files];
+  if (!files.length) return;
+  $("status").textContent = "Reading PDF(s)…";
+  try {
+    const pages = [];
+    for (const f of files) pages.push(...await extractPdf(f));
+    setSuggestions([]);
+    loadPages(pages, files.map(f => f.name).join(", "));
+  } catch (err) {
+    $("status").textContent = "Could not read that PDF: " + err.message;
+  }
+});
+
+$("sampleBtn").addEventListener("click", () => {
+  loadPages([
+    {source:"sample.pdf", page:1, text:"Project Aurora kickoff notes. The project deadline is 15 March 2027. The total budget for the project is 50,000 dollars, approved by the finance team in January. Maria Chen is the project lead and reports to the steering committee every Friday."},
+    {source:"sample.pdf", page:2, text:"Risks and next steps. The biggest risk is a delay in hardware delivery from the supplier in Taiwan. To reduce this risk, the team will order components six weeks early. The next milestone is a working prototype demo on 20 November 2026."}
+  ], "sample.pdf");
+  setSuggestions(["When is the project deadline?", "What is the budget?", "Who is the project lead?", "What is the biggest risk?"]);
+});
+
+$("clearBtn").addEventListener("click", () => { $("chat").innerHTML = ""; });
+
+$("askForm").addEventListener("submit", e => {
+  e.preventDefault();
+  const q = $("question").value.trim();
+  if (!q) return;
+  $("question").value = "";
+  addMsg("user", esc(q));
+
+  if (!chunks.length) { addMsg("bot", "Upload a PDF or load the sample document first."); return; }
+
+  const results = search(q);
+  if (!results.length) {
+    addMsg("bot", "I couldn't find anything in the document matching that. Try rephrasing with words that appear in the PDF.");
+    return;
+  }
+  const top = results[0].chunk;
+  const sources = results.map(r =>
+    `<div class="source"><span class="cite">[${esc(r.chunk.source)}, p. ${r.chunk.page}]</span> (relevance ${r.score.toFixed(2)})\n${esc(r.chunk.text)}</div>`
+  ).join("");
+  addMsg("bot",
+    `${esc(top.text)}\n<span class="cite">[${esc(top.source)}, p. ${top.page}]</span>` +
+    `<details><summary>Sources (${results.length})</summary>${sources}</details>`);
+});
+</script>
+</body>
+</html>
